@@ -8,16 +8,41 @@ for extracurricular activities at Mergington High School.
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+import json
 import os
 from pathlib import Path
+from datetime import datetime, timedelta
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+# Simple session storage (in-memory)
+active_sessions = {}
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+# Load teacher credentials
+def load_teachers():
+    """Load teacher credentials from JSON file"""
+    teachers_file = os.path.join(Path(__file__).parent, "teachers.json")
+    with open(teachers_file, "r") as f:
+        data = json.load(f)
+    return {teacher["username"]: teacher["password"] for teacher in data["teachers"]}
+
+teachers = load_teachers()
+
+# Request/Response models
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LoginResponse(BaseModel):
+    session_token: str
+    message: str
 
 # In-memory activity database
 activities = {
@@ -78,9 +103,62 @@ activities = {
 }
 
 
+def verify_session(session_token: str) -> bool:
+    """Verify if a session token is valid"""
+    if session_token not in active_sessions:
+        return False
+    # Check if session has expired (1 hour expiration)
+    if datetime.now() > active_sessions[session_token]["expires_at"]:
+        del active_sessions[session_token]
+        return False
+    return True
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.post("/login", response_model=LoginResponse)
+def login(credentials: LoginRequest):
+    """Teacher login endpoint"""
+    username = credentials.username
+    password = credentials.password
+    
+    # Verify credentials
+    if username not in teachers or teachers[username] != password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    
+    # Generate session token
+    session_token = f"{username}_{datetime.now().timestamp()}"
+    active_sessions[session_token] = {
+        "username": username,
+        "expires_at": datetime.now() + timedelta(hours=1)
+    }
+    
+    return LoginResponse(
+        session_token=session_token,
+        message=f"Welcome, {username}!"
+    )
+
+
+@app.post("/logout")
+def logout(session_token: str):
+    """Teacher logout endpoint"""
+    if session_token in active_sessions:
+        del active_sessions[session_token]
+    return {"message": "Logged out successfully"}
+
+
+@app.get("/auth/status")
+def auth_status(session_token: str = None):
+    """Check if user is authenticated"""
+    if session_token and verify_session(session_token):
+        return {
+            "authenticated": True,
+            "username": active_sessions[session_token]["username"]
+        }
+    return {"authenticated": False}
 
 
 @app.get("/activities")
@@ -89,8 +167,12 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
-    """Sign up a student for an activity"""
+def signup_for_activity(activity_name: str, email: str, session_token: str = None):
+    """Sign up a student for an activity (requires teacher authentication)"""
+    # Verify teacher is logged in
+    if not session_token or not verify_session(session_token):
+        raise HTTPException(status_code=401, detail="Teacher authentication required")
+    
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +193,12 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
-    """Unregister a student from an activity"""
+def unregister_from_activity(activity_name: str, email: str, session_token: str = None):
+    """Unregister a student from an activity (requires teacher authentication)"""
+    # Verify teacher is logged in
+    if not session_token or not verify_session(session_token):
+        raise HTTPException(status_code=401, detail="Teacher authentication required")
+    
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
